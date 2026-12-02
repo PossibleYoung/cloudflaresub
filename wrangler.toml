@@ -2,6 +2,13 @@ name = "cloudflaresub"
 main = "src/worker.js"
 compatibility_date = "2026-03-06"
 workers_dev = true
+# Keep variables set in the Cloudflare dashboard when deploying from Git.
+keep_vars = true
+
+# Declared here so Git-triggered deploys don't drop the binding.
+[[kv_namespaces]]
+binding = "SUB_STORE"
+id = "b0fbe9a2b5474974a7a7db1138044f69"
 
 [assets]
 directory = "./public"
