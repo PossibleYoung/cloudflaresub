@@ -97,6 +97,8 @@ function parseUrlLike(link, type) {
     fp: u.searchParams.get('fp') || '',
     alpn: u.searchParams.get('alpn') || '',
     flow: u.searchParams.get('flow') || '',
+    mode: u.searchParams.get('mode') || '',
+    encryption: u.searchParams.get('encryption') || '',
   };
 }
 
@@ -186,6 +188,8 @@ function encodeVless(node) {
   if (node.alpn) url.searchParams.set('alpn', node.alpn);
   if (node.fp) url.searchParams.set('fp', node.fp);
   if (node.flow) url.searchParams.set('flow', node.flow);
+  if (node.mode) url.searchParams.set('mode', node.mode);
+  if (node.encryption) url.searchParams.set('encryption', node.encryption);
   url.hash = node.name;
   return url.toString();
 }
@@ -526,14 +530,112 @@ function validateAccessToken(url, env) {
   return { ok: true };
 }
 
+// ---------------------------------------------------------------------------
+// Fixed (persistent) subscriptions
+//
+// GET  /sub/fixed/:name?token=...&target=raw|clash|surge
+//      A stable URL that never expires, so clients can keep auto-updating it.
+// POST /api/fixed/:name   (header: Authorization: Bearer <SUB_ACCESS_TOKEN>)
+//      Body: { preferredIps?, nodeLinks?, namePrefix?, keepOriginalHost? }
+//      Omitted fields keep their previously stored values, so a scheduled
+//      speed test only needs to send the new preferredIps.
+// Writes are refused unless SUB_ACCESS_TOKEN is configured.
+// ---------------------------------------------------------------------------
+
+const FIXED_NAME_RE = /^[A-Za-z0-9_-]{1,32}$/;
+
+function fixedKey(name) {
+  return `fixed:${name}`;
+}
+
+function timingSafeEqual(a, b) {
+  const x = new TextEncoder().encode(String(a));
+  const y = new TextEncoder().encode(String(b));
+  if (x.length !== y.length) return false;
+  let diff = 0;
+  for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
+  return diff === 0;
+}
+
+async function handleFixedUpdate(request, env, name) {
+  const expected = env.SUB_ACCESS_TOKEN;
+  if (!expected) {
+    return json({ ok: false, error: '服务端未设置 SUB_ACCESS_TOKEN，已禁止写入固定订阅' }, 403);
+  }
+  const auth = request.headers.get('authorization') || '';
+  if (!timingSafeEqual(auth, `Bearer ${expected}`)) {
+    return json({ ok: false, error: 'unauthorized' }, 401);
+  }
+  if (!FIXED_NAME_RE.test(name)) {
+    return json({ ok: false, error: '订阅名只能包含字母、数字、- 和 _，最长 32 位' }, 400);
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ ok: false, error: '请求体不是合法 JSON' }, 400);
+  }
+
+  const existingRaw = await env.SUB_STORE.get(fixedKey(name));
+  const previous = existingRaw ? JSON.parse(existingRaw).input || {} : {};
+  const pick = (key, fallback) => (body[key] !== undefined ? body[key] : previous[key] ?? fallback);
+
+  const input = {
+    nodeLinks: String(pick('nodeLinks', '')),
+    preferredIps: String(pick('preferredIps', '')),
+    namePrefix: String(pick('namePrefix', '')),
+    keepOriginalHost: pick('keepOriginalHost', true) !== false,
+  };
+
+  const baseNodes = parseRawLinks(input.nodeLinks);
+  const preferredEndpoints = parsePreferredEndpoints(input.preferredIps);
+  if (!baseNodes.length) return json({ ok: false, error: '没有识别到可用节点（首次写入需要提供 nodeLinks）' }, 400);
+  if (!preferredEndpoints.length) return json({ ok: false, error: '没有识别到可用优选地址' }, 400);
+
+  const options = { namePrefix: input.namePrefix, keepOriginalHost: input.keepOriginalHost };
+  const nodes = buildNodes(baseNodes, preferredEndpoints, options);
+
+  const record = {
+    version: 1,
+    fixed: true,
+    updatedAt: new Date().toISOString(),
+    input,
+    options,
+    nodes,
+  };
+  // No expirationTtl: fixed subscriptions persist until overwritten.
+  await env.SUB_STORE.put(fixedKey(name), JSON.stringify(record));
+
+  return json({
+    ok: true,
+    name,
+    updatedAt: record.updatedAt,
+    counts: {
+      inputNodes: baseNodes.length,
+      preferredEndpoints: preferredEndpoints.length,
+      outputNodes: nodes.length,
+    },
+    url: `${new URL(request.url).origin}/sub/fixed/${name}?token=<SUB_ACCESS_TOKEN>`,
+  });
+}
+
 async function handleSub(url, env) {
   const tokenCheck = validateAccessToken(url, env);
   if (!tokenCheck.ok) return tokenCheck.response;
 
-  const id = url.pathname.split('/').pop();
-  if (!id) return text('missing id', 400);
+  const parts = url.pathname.split('/').filter(Boolean); // ['sub', id] or ['sub', 'fixed', name]
+  let storeKey;
+  if (parts.length === 3 && parts[1] === 'fixed') {
+    if (!FIXED_NAME_RE.test(parts[2])) return text('invalid name', 400);
+    storeKey = fixedKey(parts[2]);
+  } else if (parts.length === 2 && parts[1]) {
+    storeKey = `sub:${parts[1]}`;
+  } else {
+    return text('missing id', 400);
+  }
 
-  const raw = await env.SUB_STORE.get(`sub:${id}`);
+  const raw = await env.SUB_STORE.get(storeKey);
   if (!raw) return text('not found', 404);
 
   const record = JSON.parse(raw);
@@ -569,6 +671,10 @@ export default {
 
     if (request.method === 'POST' && url.pathname === '/api/generate') {
       return handleGenerate(request, env, url);
+    }
+
+    if (request.method === 'POST' && url.pathname.startsWith('/api/fixed/')) {
+      return handleFixedUpdate(request, env, url.pathname.slice('/api/fixed/'.length));
     }
 
     if (request.method === 'GET' && url.pathname.startsWith('/sub/')) {

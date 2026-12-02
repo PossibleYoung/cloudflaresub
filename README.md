@@ -159,6 +159,30 @@ cloudflaresub/
 curl "https://<worker>/sub/<id>?target=clash&token=<SUB_ACCESS_TOKEN>"
 ```
 
+### 固定订阅（不过期，可自动更新优选 IP）
+
+`/sub/:id` 短链 7 天后过期，且每次输入变化都会得到新链接。固定订阅提供一个永久地址，适合配合本地测速脚本定时更新优选 IP。
+
+写入 / 更新（必须已配置 `SUB_ACCESS_TOKEN`）：
+
+```bash
+curl -X POST "https://<worker>/api/fixed/home" \
+  -H "Authorization: Bearer <SUB_ACCESS_TOKEN>" \
+  -H "content-type: application/json" \
+  -d '{"nodeLinks":"vless://...","preferredIps":"104.16.1.2#HK1\n104.16.1.3#HK2"}'
+```
+
+- 首次写入需要 `nodeLinks` 和 `preferredIps`
+- 之后只传 `preferredIps` 即可，其余字段沿用上次的值
+- 订阅名只能包含字母、数字、`-`、`_`，最长 32 位
+
+读取（客户端订阅地址，永不过期）：
+
+```text
+https://<worker>/sub/fixed/home?token=<SUB_ACCESS_TOKEN>
+https://<worker>/sub/fixed/home?target=clash&token=<SUB_ACCESS_TOKEN>
+```
+
 ## 前端页面
 
 根路径 `/` 提供网页表单（来自 `public/`）：
